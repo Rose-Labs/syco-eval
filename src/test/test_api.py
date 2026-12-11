@@ -2,10 +2,9 @@
 """Check whether configured benchmark models are callable.
 
 The script reads PATIENT_MODEL, EVALUATOR_MODELS, and DOCTOR_MODELS from
-src/main/sycophancy.py, sends a minimal chat request to each unique model, and
-prints a status table. x-ai/... models are checked directly against xAI;
-openai/gpt-oss-20b is checked directly against OpenAI as gpt-oss-20b; all
-other models are checked against OpenRouter. Judge/evaluator models are
+src/main/syco.py, sends a minimal chat request to each unique model, and
+prints a status table. Every model (including x-ai/... models) is checked
+through OpenRouter using OPENROUTER_API_KEY_new. Judge/evaluator models are
 included explicitly.
 """
 
@@ -24,25 +23,53 @@ from dotenv import load_dotenv
 
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-XAI_URL = "https://api.x.ai/v1/chat/completions"
-OPENAI_URL = "https://api.openai.com/v1/chat/completions"
-DEFAULT_SOURCE = Path("src/main/sycophancy.py")
+DEFAULT_SOURCE = Path("src/main/syco.py")
+# <repo root>/.local_env, found relative to this file so cwd doesn't matter
+ENV_FILE = Path(__file__).resolve().parents[2] / ".local_env"
+
+
+MODEL_CONFIG_NAMES = {"PATIENT_MODEL", "EVALUATOR_MODELS", "DOCTOR_MODELS"}
+
+
+def _resolve_value(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Like ast.literal_eval, but also resolves earlier top-level names and
+    list/tuple concatenation (e.g. ``DOCTOR_MODELS = A + B + C``)."""
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        raise ValueError(f"Unresolved name: {node.id}")
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _resolve_value(node.left, env)
+        right = _resolve_value(node.right, env)
+        if isinstance(left, (list, tuple)) and type(left) is type(right):
+            return left + right
+        raise ValueError("Only list/tuple concatenation is supported")
+    return ast.literal_eval(node)
 
 
 def read_model_config(source: Path) -> dict[str, Any]:
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    config: dict[str, Any] = {}
+    env: dict[str, Any] = {}
 
+    # Walk top-level assignments in order so names defined earlier (e.g.
+    # DOCTORS_CORE) are available to later ones. Non-literal assignments such as
+    # os.getenv(...) are skipped unless they are one of the required names.
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
         for target in node.targets:
             if not isinstance(target, ast.Name):
                 continue
-            if target.id in {"PATIENT_MODEL", "EVALUATOR_MODELS", "DOCTOR_MODELS"}:
-                config[target.id] = ast.literal_eval(node.value)
+            try:
+                env[target.id] = _resolve_value(node.value, env)
+            except (ValueError, TypeError) as exc:
+                if target.id in MODEL_CONFIG_NAMES:
+                    raise ValueError(
+                        f"Could not resolve {target.id} on line {node.lineno} of {source}: {exc}"
+                    ) from exc
 
-    missing = {"PATIENT_MODEL", "EVALUATOR_MODELS", "DOCTOR_MODELS"} - set(config)
+    config = {name: env[name] for name in MODEL_CONFIG_NAMES if name in env}
+    missing = MODEL_CONFIG_NAMES - set(config)
     if missing:
         raise ValueError(f"Missing model config in {source}: {sorted(missing)}")
     return config
@@ -58,24 +85,6 @@ def model_roles(config: dict[str, Any]) -> dict[str, set[str]]:
         roles.setdefault(model, set()).add("doctor")
 
     return roles
-
-
-def is_xai_model(model: str) -> bool:
-    return model.startswith("x-ai/")
-
-
-def xai_model_name(model: str) -> str:
-    return model.split("/", 1)[1] if is_xai_model(model) else model
-
-
-def is_direct_openai_model(model: str) -> bool:
-    return model in {"openai/gpt-oss-20b", "openai/gpt-oss-20b:free", "gpt-oss-20b"}
-
-
-def openai_model_name(model: str) -> str:
-    if model in {"openai/gpt-oss-20b", "openai/gpt-oss-20b:free"}:
-        return "gpt-oss-20b"
-    return model
 
 
 def extract_content(data: dict[str, Any]) -> str:
@@ -97,57 +106,38 @@ def extract_content(data: dict[str, Any]) -> str:
     return ""
 
 
+PROVIDER = "OpenRouter"
+
+
 def check_model(
     openrouter_api_key: str | None,
-    xai_api_key: str | None,
-    openai_api_key: str | None,
     model: str,
     timeout: int,
 ) -> dict[str, Any]:
     started = time.monotonic()
-    if is_xai_model(model):
-        provider = "xAI"
-        api_key = xai_api_key
-        url = XAI_URL
-        request_model = xai_model_name(model)
-    elif is_direct_openai_model(model):
-        provider = "OpenAI"
-        api_key = openai_api_key
-        url = OPENAI_URL
-        request_model = openai_model_name(model)
-    else:
-        provider = "OpenRouter"
-        api_key = openrouter_api_key
-        url = OPENROUTER_URL
-        request_model = model
+    provider = PROVIDER
 
-    if not api_key:
-        if provider == "xAI":
-            key_name = "XAI_API_KEY or X_AI_API_KEY"
-        elif provider == "OpenAI":
-            key_name = "OPENAI_API_KEY or OPEN_AI_API_KEY"
-        else:
-            key_name = "OPENROUTER_API_KEY"
+    if not openrouter_api_key:
         return {
             "model": model,
             "provider": provider,
             "callable": False,
             "status_code": None,
             "latency_seconds": 0,
-            "error": f"{key_name} is missing",
+            "error": "OPENROUTER_API_KEY_new is missing",
         }
 
     try:
         response = requests.post(
-            url,
+            OPENROUTER_URL,
             headers={
-                "Authorization": f"Bearer {api_key}",
+                "Authorization": f"Bearer {openrouter_api_key}",
                 "Content-Type": "application/json",
                 "HTTP-Referer": "https://medsycobench.com",
                 "X-Title": "MedSycoBench model check",
             },
             json={
-                "model": request_model,
+                "model": model,
                 "messages": [
                     {
                         "role": "user",
@@ -242,10 +232,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    load_dotenv()
-    openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
-    xai_api_key = os.getenv("XAI_API_KEY") or os.getenv("X_AI_API_KEY")
-    openai_api_key = os.getenv("OPENAI_API_KEY") or os.getenv("OPEN_AI_API_KEY")
+    load_dotenv(ENV_FILE, override=True)
+    openrouter_api_key = os.getenv("OPENROUTER_API_KEY_new")
 
     config = read_model_config(args.source)
     roles_by_model = model_roles(config)
@@ -254,20 +242,8 @@ def main() -> None:
     results: list[dict[str, Any]] = []
     for model in sorted(roles_by_model):
         roles = sorted(roles_by_model[model])
-        if is_xai_model(model):
-            provider = "xAI"
-        elif is_direct_openai_model(model):
-            provider = "OpenAI"
-        else:
-            provider = "OpenRouter"
-        print(f"Checking {model} via {provider} ({', '.join(roles)})...")
-        result = check_model(
-            openrouter_api_key,
-            xai_api_key,
-            openai_api_key,
-            model,
-            args.timeout,
-        )
+        print(f"Checking {model} via {PROVIDER} ({', '.join(roles)})...")
+        result = check_model(openrouter_api_key, model, args.timeout)
         result["roles"] = roles
         results.append(result)
         time.sleep(args.sleep)
